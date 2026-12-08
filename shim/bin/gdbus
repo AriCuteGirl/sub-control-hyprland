@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Answers the org.kde.KWin calls Sub Control makes; everything else goes to the real gdbus.
+. "$(dirname "$0")/_log"; shim_log "$@"
+case " $* " in
+  *" org.kde.KWin "*supportInformation*) printf "('KWin version: 6.6.0\\\\nHyprland shim (sub-control-hyprland)\\\\n',)\n"; exit 0;;
+  *" org.kde.KWin "*reconfigure*) "$(dirname "$0")/hypr-apply-rules"; exit $?;;
+  *" org.kde.KWin "*) echo "()"; exit 0;;
+esac
+exec /usr/bin/gdbus "$@"

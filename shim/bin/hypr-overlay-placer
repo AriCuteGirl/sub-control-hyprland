@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Keeps Sub Control's effect overlays covering their monitor on Hyprland.
+
+On KWin the overlay asks for fullscreen on one output and a KWin rule keeps it
+above everything. Hyprland can't pin a fullscreen window, and a fullscreen
+window would hide the windows under a transparent overlay. So this helper:
+
+  1. learns which monitor each overlay belongs to from the app's own log
+     ("overlay: pinning fullscreen to captured monitor ..." for the primary,
+     "overlay N: covering ..." for the others), read from a FIFO the launcher
+     tees stderr into. Hyprland ignores fullscreen requests from winit apps,
+     so the request itself never reaches the compositor. If the log is
+     unavailable, the window's current monitor is used;
+  2. if a fullscreen request does get through, drops Hyprland's fullscreen but
+     keeps the client told it is fullscreen (fullscreen_state internal=0 client=2);
+  3. floats + pins the window (pinned windows draw above fullscreen windows)
+     and sizes it exactly to that monitor's logical rectangle.
+
+It listens on Hyprland's event socket (.socket2.sock) and exits with the app.
+Usage: hypr-overlay-placer <app-pid> [log-fifo]
+"""
+import json
+import re
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+CLASS = "com.KinkyRaven.SubControl.overlay"
+GRACE = 0.6  # seconds to wait after a window opens for its fullscreen request
+HERE = os.path.dirname(os.path.abspath(__file__))
+LOG = os.environ.get("SUBCONTROL_SHIM_LOG") or os.path.join(
+    os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "subcontrol-hypr-shim.log")
+
+
+def log(msg):
+    try:
+        with open(LOG, "a") as f:
+            f.write(time.strftime("%H:%M:%S") + " hypr-overlay-placer: " + msg + "\n")
+    except OSError:
+        pass
+
+
+def hyprctl(*args):
+    r = subprocess.run(["hyprctl", *args], capture_output=True, text=True)
+    return r.stdout.strip()
+
+
+def hj(what):
+    try:
+        return json.loads(hyprctl("-j", what))
+    except (json.JSONDecodeError, ValueError):
+        return []
+
+
+LUA = hyprctl("repl", "return 1") == "1"  # Lua config (Hyprland 0.5x+) vs hyprlang
+
+
+def dispatch(kind, addr, **kw):
+    w = f"address:{addr}"
+    if LUA:
+        lua = {
+            "fsstate": f'hl.dsp.window.fullscreen_state({{ internal = 0, client = 2, window = "{w}" }})',
+            "float": f'hl.dsp.window.float({{ action = "set", window = "{w}" }})',
+            "pin": f'hl.dsp.window.pin({{ action = "set", window = "{w}" }})',
+            "move": f'hl.dsp.window.move({{ x = {kw.get("x")}, y = {kw.get("y")}, window = "{w}" }})',
+            "resize": f'hl.dsp.window.resize({{ x = {kw.get("x")}, y = {kw.get("y")}, window = "{w}" }})',
+        }[kind]
+        out = hyprctl("dispatch", lua)
+    else:
+        cmd = {
+            "fsstate": f"fullscreenstate 0 2 {w}",
+            "float": f"setfloating {w}",
+            "pin": f"pin {w}",  # legacy pin toggles: only called when not pinned
+            "move": f"movewindowpixel exact {kw.get('x')} {kw.get('y')},{w}",
+            "resize": f"resizewindowpixel exact {kw.get('x')} {kw.get('y')},{w}",
+        }[kind]
+        out = hyprctl("dispatch", *cmd.split(" ", 1))
+    if out != "ok":
+        log(f"{kind} {addr} -> {out}")
+
+
+def mon_rect(m):
+    w, h = m["width"] / m["scale"], m["height"] / m["scale"]
+    if m.get("transform", 0) % 2 == 1:
+        w, h = h, w
+    return m["x"], m["y"], round(w), round(h)
+
+
+class Placer:
+    def __init__(self):
+        self.target = {}   # window address -> monitor id
+        self.opened = {}   # window address -> time first seen
+        self.lock = threading.Lock()
+        self.wanted = {}   # overlay index (0 = primary) -> monitor name, from the app log
+
+    def read_log(self, fifo):
+        pri = re.compile(r'overlay: pinning fullscreen to captured monitor Some\("([^"]+)"\)')
+        sec = re.compile(r'overlay (\d+): covering Some\("([^"]+)"\)')
+        while True:
+            with open(fifo, errors="replace") as f:
+                for line in f:
+                    m = pri.search(line)
+                    if m:
+                        self.wanted[0] = m.group(1)
+                    m = m or sec.search(line)
+                    if m and m.re is sec:
+                        self.wanted[int(m.group(1))] = m.group(2)
+                    if m:
+                        log(f"app log: overlays want {self.wanted}")
+                        with self.lock:
+                            self.target.clear()  # re-place against the new wish
+                        self.tick()
+
+    def corrected_wanted(self):
+        """The app names its captured monitor from the portal's stream position,
+        which xdg-desktop-portal-hyprland reports as (0,0) for every monitor, so
+        the name can be wrong. The hyprcapture-exclude plugin knows which monitor
+        is really being shared; if exactly one is, the primary overlay goes there
+        and a secondary overlay meant for that monitor takes the primary's old one."""
+        wanted = dict(self.wanted)
+        try:
+            shares = json.loads(hyprctl("capture-exclude")).get("shares", [])
+        except (json.JSONDecodeError, ValueError, AttributeError):
+            return wanted
+        real = sorted({s["monitor"] for s in shares})
+        if len(real) == 1:
+            self._last_real = real
+        elif not real:
+            # No share frame in the last 2 s (a static screen sends none): keep
+            # the last known monitor instead of jumping back to the app's guess.
+            real = getattr(self, "_last_real", [])
+        if len(real) != 1 or 0 not in wanted or wanted[0] == real[0]:
+            return wanted
+        old = wanted[0]
+        for k, v in wanted.items():
+            if k != 0 and v == real[0]:
+                wanted[k] = old
+        wanted[0] = real[0]
+        if getattr(self, "_logged_fix", None) != (old, real[0]):
+            log(f"app thinks it captures {old}, Hyprland is sharing {real[0]}: using {real[0]}")
+            self._logged_fix = (old, real[0])
+        return wanted
+
+    def tick(self):
+        with self.lock:
+            mons = {m["id"]: m for m in hj("monitors")}
+            wins = [c for c in hj("clients") if c.get("class") == CLASS]
+            live = {c["address"] for c in wins}
+            for a in list(self.target):
+                if a not in live:
+                    self.target.pop(a, None)
+                    self.opened.pop(a, None)
+            now = time.monotonic()
+            byname = {m["name"]: i for i, m in mons.items()}
+            wanted = self.corrected_wanted() if wins else {}
+            for idx, c in enumerate(sorted(wins, key=lambda c: c.get("stableId", 0))):
+                want = byname.get(wanted.get(idx))
+                if want is not None and c["fullscreen"] == 0:
+                    self.target[c["address"]] = want
+            for c in wins:
+                a = c["address"]
+                self.opened.setdefault(a, now)
+                if c["fullscreen"] != 0:
+                    # The app's own request: this is the monitor it wants.
+                    self.target[a] = c["monitor"]
+                    log(f"{a} asked for fullscreen on monitor {c['monitor']}")
+                    dispatch("fsstate", a)
+                    c["floating"] = False
+                elif a not in self.target:
+                    if now - self.opened[a] < GRACE:
+                        continue
+                    self.target[a] = c["monitor"]
+                m = mons.get(self.target[a])
+                if m is None:
+                    continue
+                x, y, w, h = mon_rect(m)
+                if not c["floating"]:
+                    dispatch("float", a)
+                if not c["pinned"]:
+                    dispatch("pin", a)
+                if [w, h] != c["size"]:
+                    dispatch("resize", a, x=w, y=h)
+                if [x, y] != c["at"]:
+                    dispatch("move", a, x=x, y=y)
+                if [w, h] != c["size"] or [x, y] != c["at"] or not c["pinned"]:
+                    log(f"{a} placed over {m['name']} at {x},{y} {w}x{h}")
+
+
+def main():
+    pid = int(sys.argv[1]) if len(sys.argv) > 1 else 0
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if not sig:
+        return
+    path = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "hypr", sig, ".socket2.sock")
+    p = Placer()
+    log(f"started for pid {pid} (lua={LUA})")
+
+    def alive():
+        if not pid:
+            return True
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    def heartbeat():
+        # Covers the grace period and anything the event stream misses.
+        while alive():
+            p.tick()
+            time.sleep(1.0)
+        log("app exited, stopping")
+        os._exit(0)
+
+    threading.Thread(target=heartbeat, daemon=True).start()
+    if len(sys.argv) > 2:
+        threading.Thread(target=p.read_log, args=(sys.argv[2],), daemon=True).start()
+
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(path)
+    buf = b""
+    relevant = ("openwindow", "fullscreen", "movewindow", "changefloatingmode",
+                "monitoradded", "monitorremoved", "pin")
+    while True:
+        data = s.recv(65536)
+        if not data:
+            break
+        buf += data
+        *lines, buf = buf.split(b"\n")
+        hit = False
+        for line in lines:
+            ev = line.split(b">>", 1)[0].decode(errors="replace")
+            if ev == "configreloaded":
+                # A reload drops rules added with hyprctl; put them back.
+                subprocess.run([os.path.join(HERE, "hypr-apply-rules"), "--force"])
+            if ev.rstrip("v2") in relevant or ev in relevant:
+                hit = True
+        if hit:
+            time.sleep(0.05)
+            p.tick()
+
+
+if __name__ == "__main__":
+    main()

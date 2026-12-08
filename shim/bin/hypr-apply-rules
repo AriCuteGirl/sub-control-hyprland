@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Turns the KWin window rules Sub Control wrote (via kwriteconfig6) into Hyprland
+# window rules, added live with `hyprctl eval` (Lua config, Hyprland >= 0.5x) or
+# `hyprctl keyword windowrule` (hyprlang config) as a fallback.
+#
+# KWin's "exclude from capture" maps to the `no_capture` tag, which the
+# hyprcapture-exclude plugin honours. Exit status tells the app whether the
+# rule "took": if a rule asks for capture exclusion and the plugin isn't
+# loaded, exit 1, so the app keeps capture off (as upstream does without KWin)
+# instead of capturing its own overlay and mirroring the screen.
+. "$(dirname "$0")/_log"; shim_log "$@"
+db="$SHIM_STATE/kwinrulesrc.db"; [ -f "$db" ] || exit 0
+get() { grep -F -- "$1"$'\t'"$2"$'\t' "$db" | tail -1 | cut -f3-; }
+done_mark="$SHIM_STATE/applied-${HYPRLAND_INSTANCE_SIGNATURE:-none}"
+[ "$1" = --force ] && rm -f "$done_mark"
+plugin_ok() { hyprctl capture-exclude 2>/dev/null | grep -q '"plugin":"hyprcapture-exclude"'; }
+need_plugin=0
+IFS=, read -ra groups <<<"$(get General rules)"
+for g in "${groups[@]}"; do
+  [ -n "$g" ] || continue
+  cls=$(get "$g" wmclass); [ -n "$cls" ] || continue
+  case "$(get "$g" wmclassmatch)" in
+    1) re="^($(printf %s "$cls" | sed 's/[][\.^$*+?(){}|]/\\&/g'))\$";;
+    3) re=$cls;;
+    *) re=".*$(printf %s "$cls" | sed 's/[][\.^$*+?(){}|]/\\&/g').*";;
+  esac
+  [ "$(get "$g" excludefromcapture)" = true ] && need_plugin=1
+  sig="$g $re $(grep -F -- "$g"$'\t' "$db" | md5sum | cut -c1-8)"
+  grep -qxF -- "$sig" "$done_mark" 2>/dev/null && { shim_log "already applied $g"; continue; }
+  props=() kw=()
+  # KWin "keep above": float here; hypr-overlay-placer pins it once it knows the
+  # target monitor (Hyprland won't fullscreen a window that is already pinned,
+  # and the overlay's fullscreen request is how it names its monitor).
+  [ "$(get "$g" above)" = true ] && { props+=("float = true"); kw+=("float on"); }
+  [ "$(get "$g" acceptfocus)" = false ] && { props+=("no_focus = true" "no_initial_focus = true"); kw+=("no_focus on" "no_initial_focus on"); }
+  [ "$(get "$g" noborder)" = true ] && { props+=("border_size = 0" "rounding = 0" "no_shadow = true"); kw+=("border_size 0" "rounding 0" "no_shadow on"); }
+  # The overlay draws its own transparency and effects: keep Hyprland's own effects off it.
+  if [ "$(get "$g" excludefromcapture)" = true ]; then
+    props+=('tag = "+no_capture"' "no_blur = true" "no_anim = true" "no_dim = true" 'opacity = "1.0 override 1.0 override"')
+    kw+=("tag +no_capture" "no_blur on" "no_anim on" "no_dim on" "opacity 1.0 override 1.0 override")
+  fi
+  [ ${#props[@]} -gt 0 ] || continue
+  lre=${re//\\/\\\\}
+  lua="hl.window_rule({ match = { class = \"$lre\" }, $(IFS=,; echo "${props[*]}") })"
+  out=$(hyprctl eval "$lua" 2>&1); rc=$?
+  shim_log "eval rc=$rc: $lua -> $out"
+  if [ $rc -ne 0 ] || printf %s "$out" | grep -qiE 'error|unknown|invalid'; then
+    for k in "${kw[@]}"; do o=$(hyprctl keyword windowrule "$k, match:class $re" 2>&1); shim_log "keyword windowrule $k -> $o"; done
+  fi
+  echo "$sig" >> "$done_mark"
+done
+if [ $need_plugin = 1 ] && ! plugin_ok; then
+  shim_log "capture exclusion requested but hyprcapture-exclude is not loaded: reporting failure"
+  exit 1
+fi
+exit 0

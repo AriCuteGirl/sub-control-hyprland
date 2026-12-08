@@ -1,0 +1,5 @@
+# Sourced by every shim. Logging + shared state location.
+SHIM_LOG="${SUBCONTROL_SHIM_LOG:-${XDG_RUNTIME_DIR:-/tmp}/subcontrol-hypr-shim.log}"
+SHIM_STATE="${XDG_RUNTIME_DIR:-/tmp}/subcontrol-hypr-shim"
+mkdir -p "$SHIM_STATE"
+shim_log() { { printf '%s %s:' "$(date +%T.%N | cut -c1-12)" "$(basename "$0")"; printf ' [%s]' "$@"; echo; } >>"$SHIM_LOG" 2>/dev/null; }

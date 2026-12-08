@@ -1,0 +1,8 @@
+# Upstream Sub Control is proprietary: never commit or release it, patched or not.
+*.AppImage
+original.AppImage
+extract/
+build/
+dist/
+plugin/*.so
+__pycache__/

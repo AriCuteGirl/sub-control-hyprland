@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Stand-in for kreadconfig6: reads what kwriteconfig6 stored.
+. "$(dirname "$0")/_log"; shim_log "$@"
+file= group= key= def=
+while [ $# -gt 0 ]; do
+  case "$1" in --file) file=$2; shift 2;; --group) group=$2; shift 2;; --key) key=$2; shift 2;; --default) def=$2; shift 2;; *) shift;; esac
+done
+db="$SHIM_STATE/${file##*/}.db"
+v=$(grep -F -- "$group"$'\t'"$key"$'\t' "$db" 2>/dev/null | tail -1 | cut -f3-)
+echo "${v:-$def}"

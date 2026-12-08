@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Sets the desktop wallpaper on Hyprland for Sub Control's wallpaper effect.
+# On Plasma the app runs a PlasmaShell script through qdbus6; the qdbus6 shim
+# hands that script here and this pulls the image path out of it.
+#
+#   hypr-wallpaper --plasma-script '<js>'   set from a PlasmaShell script
+#   hypr-wallpaper --set <path>             set directly
+#   hypr-wallpaper --restore                put back the wallpaper that was there
+#                                           before Sub Control first changed it
+#
+# Backends, first that works: $SUBCONTROL_WALLPAPER_CMD (with %f for the path),
+# noctalia, hyprpaper, awww/swww, swaybg.
+. "$(dirname "$0")/_log"; shim_log "${1:-}" "${2:0:200}"
+keep="${XDG_STATE_HOME:-$HOME/.local/state}/subcontrol-hyprland"
+mkdir -p "$keep"; prev="$keep/previous-wallpaper"
+
+urldecode() { local s=${1//+/ }; printf '%b' "${s//%/\\x}"; }
+
+current() {
+  if command -v noctalia >/dev/null && noctalia msg wallpaper-get 2>/dev/null | grep -q .; then noctalia msg wallpaper-get 2>/dev/null | head -1; return; fi
+  if pgrep -x hyprpaper >/dev/null; then hyprctl hyprpaper listactive 2>/dev/null | head -1 | sed 's/^[^=]*= *//'; return; fi
+  for t in awww swww; do command -v $t >/dev/null && $t query 2>/dev/null | head -1 | sed -n 's/.*image: //p' && return; done
+}
+
+apply() {
+  local f=$1
+  [ -f "$f" ] || { shim_log "no such image: $f"; return 1; }
+  if [ -n "${SUBCONTROL_WALLPAPER_CMD:-}" ]; then sh -c "${SUBCONTROL_WALLPAPER_CMD//%f/\"\$1\"}" sh "$f"; return; fi
+  if command -v noctalia >/dev/null && noctalia msg wallpaper-set "$f" >/dev/null 2>&1; then shim_log "noctalia: $f"; return 0; fi
+  if pgrep -x hyprpaper >/dev/null; then
+    hyprctl hyprpaper preload "$f" >/dev/null 2>&1; hyprctl hyprpaper wallpaper ",$f" >/dev/null 2>&1 && { shim_log "hyprpaper: $f"; return 0; }
+  fi
+  for t in awww swww; do command -v $t >/dev/null && $t img "$f" >/dev/null 2>&1 && { shim_log "$t: $f"; return 0; }; done
+  if command -v swaybg >/dev/null; then
+    [ -f "$keep/swaybg.pid" ] && kill "$(cat "$keep/swaybg.pid")" 2>/dev/null
+    setsid swaybg -m fill -i "$f" >/dev/null 2>&1 & echo $! > "$keep/swaybg.pid"; shim_log "swaybg: $f"; return 0
+  fi
+  shim_log "no wallpaper tool found for $f"; return 1
+}
+
+case "${1:-}" in
+  --plasma-script)
+    img=$(printf '%s' "$2" | sed -n 's/.*writeConfig("Image", *"\([^"]*\)").*/\1/p')
+    img=${img#file://}; img=$(urldecode "$img")
+    [ -f "$prev" ] || current > "$prev"
+    apply "$img";;
+  --set) [ -f "$prev" ] || current > "$prev"; apply "$2";;
+  --restore) [ -s "$prev" ] && apply "$(cat "$prev")" && rm -f "$prev";;
+  *) echo "usage: $0 --plasma-script <js> | --set <path> | --restore" >&2; exit 2;;
+esac

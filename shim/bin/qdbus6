@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Stand-in for qdbus6/qdbus: KWin reconfigure -> Hyprland rules, PlasmaShell wallpaper script -> Hyprland wallpaper.
+. "$(dirname "$0")/_log"; shim_log "$@"
+here=$(dirname "$0")
+case "$1 $2 $3" in
+  "org.kde.KWin /KWin reconfigure"*|"org.kde.KWin /KWin org.kde.KWin.reconfigure"*) exec "$here/hypr-apply-rules";;
+  "org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell.evaluateScript"*) exec "$here/hypr-wallpaper" --plasma-script "$4";;
+  org.kde.*) exit 0;;
+esac
+real=$(PATH=$(printf %s "$PATH" | tr ':' '\n' | grep -vxF "$here" | paste -sd:) command -v "$(basename "$0")")
+[ -n "$real" ] && exec "$real" "$@"
+exit 1
